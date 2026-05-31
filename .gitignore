@@ -1,0 +1,15 @@
+# Secrets & runtime state — never commit
+.env
+certs/
+logs/
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Backups & editor artifacts
+*.bak
+*.swp
+.DS_Store

@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI DLP Proxy — Admin Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>🛡️ AI DLP Proxy — Admin</h1>
+    <nav>
+      <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="logs">Realtime Logs</button>
+      <button class="tab" data-tab="enroll">Enroll tài liệu mật</button>
+      <button class="tab" data-tab="manage">Hash &amp; Fingerprint</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- Overview -->
+    <section id="overview" class="page active">
+      <h2>Tổng quan</h2>
+      <div class="cards" id="stat-cards"></div>
+      <p class="muted">Tự động làm mới mỗi 5 giây.</p>
+    </section>
+
+    <!-- Realtime logs -->
+    <section id="logs" class="page">
+      <h2>Audit log realtime <span class="muted">(poll 2s)</span></h2>
+      <table id="logs-table">
+        <thead>
+          <tr><th>Thời gian</th><th>Action</th><th>Host</th><th>Path</th><th>Hits</th><th>PII / Entities</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <!-- Enroll -->
+    <section id="enroll" class="page">
+      <h2>Enroll tài liệu mật</h2>
+      <p class="muted">Upload → xem trước → xác nhận. File mẫu KHÔNG được lưu lại.</p>
+      <input type="file" id="enroll-file">
+      <button id="btn-preview">Xem trước</button>
+
+      <div id="preview-box" class="hidden">
+        <h3>Kết quả xem trước</h3>
+        <table class="kv">
+          <tr><td>Tên file</td><td id="pv-name"></td></tr>
+          <tr><td>Kích thước</td><td id="pv-size"></td></tr>
+          <tr><td>SHA256 (prefix)</td><td id="pv-sha"></td></tr>
+          <tr><td>Số ký tự trích được</td><td id="pv-chars"></td></tr>
+          <tr><td>Số shingle</td><td id="pv-shingles"></td></tr>
+          <tr><td>Fingerprint được?</td><td id="pv-fp"></td></tr>
+        </table>
+
+        <h3>Metadata</h3>
+        <div class="form-grid">
+          <label>Nhãn (label)<input type="text" id="md-label"></label>
+          <label>Mức độ
+            <select id="md-severity"><option>high</option><option>medium</option><option>low</option></select>
+          </label>
+          <label>Hành động
+            <select id="md-action"><option>block</option><option>redact</option><option>log</option></select>
+          </label>
+          <label>Ngưỡng containment<input type="number" id="md-threshold" step="0.05" min="0" max="1"></label>
+          <label>Shingle size<input type="number" id="md-shingle" min="1" max="20"></label>
+        </div>
+        <button id="btn-enroll">Xác nhận enroll</button>
+        <p id="enroll-result" class="muted"></p>
+      </div>
+    </section>
+
+    <!-- Manage -->
+    <section id="manage" class="page">
+      <h2>Confidential hashes</h2>
+      <table id="hashes-table">
+        <thead><tr><th>ID</th><th>Filename</th><th>Label</th><th>Severity</th><th>Action</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+
+      <h2>Document fingerprints</h2>
+      <table id="fps-table">
+        <thead><tr><th>ID</th><th>Label</th><th>Source</th><th>Thr.</th><th>Shingle</th><th>#FP</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <!-- Log detail modal -->
+  <div id="modal" class="modal-overlay hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>Chi tiết sự kiện</h3>
+        <button id="modal-close" class="modal-x">✕</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

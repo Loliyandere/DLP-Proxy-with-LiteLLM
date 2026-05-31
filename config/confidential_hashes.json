@@ -1,0 +1,13 @@
+{
+  "files": [
+    {
+      "id": "hash_8026be5b055c15d4",
+      "sha256": "8026be5b055c15d4127c695b3f989dd8c93229523ccb26584703cb9fe22390e1",
+      "filename": "tờ trình.docx",
+      "label": "tờ trình",
+      "severity": "high",
+      "action": "block",
+      "created_at": "2026-05-29T19:38:26Z"
+    }
+  ]
+}

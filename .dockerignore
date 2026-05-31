@@ -1,0 +1,16 @@
+# Secrets & runtime state — never bake into the image
+.env
+certs/
+logs/
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# VCS & dev artifacts
+.git/
+.gitignore
+test_*.py
+*.md

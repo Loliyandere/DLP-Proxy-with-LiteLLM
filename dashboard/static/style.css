@@ -1,0 +1,84 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  background: #0f1419;
+  color: #e6e6e6;
+}
+header {
+  background: #161b22;
+  padding: 14px 20px;
+  border-bottom: 1px solid #30363d;
+}
+header h1 { margin: 0 0 10px; font-size: 18px; }
+nav { display: flex; gap: 8px; flex-wrap: wrap; }
+.tab {
+  background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+  padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.tab.active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+main { padding: 20px; max-width: 1100px; margin: 0 auto; }
+.page { display: none; }
+.page.active { display: block; }
+h2 { font-size: 16px; border-bottom: 1px solid #30363d; padding-bottom: 6px; }
+.muted { color: #8b949e; font-size: 12px; }
+.hidden { display: none; }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.card {
+  background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+  padding: 16px; text-align: center;
+}
+.card .num { font-size: 28px; font-weight: 700; }
+.card .lbl { font-size: 12px; color: #8b949e; margin-top: 4px; }
+.card.alert .num { color: #f85149; }
+
+table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13px; }
+th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid #21262d; }
+th { color: #8b949e; font-weight: 600; }
+tr:hover td { background: #161b22; }
+
+.badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+.badge.block { background: #5a1e1e; color: #ff7b72; }
+.badge.redact { background: #4a3a14; color: #e3b341; }
+.badge.log { background: #1c3a4a; color: #79c0ff; }
+
+button {
+  background: #238636; color: #fff; border: 0; padding: 8px 16px;
+  border-radius: 6px; cursor: pointer; font-size: 13px; margin: 8px 4px 8px 0;
+}
+button.danger { background: #6e2630; }
+button:hover { filter: brightness(1.1); }
+
+input, select {
+  background: #0d1117; color: #e6e6e6; border: 1px solid #30363d;
+  border-radius: 6px; padding: 6px 8px; font-size: 13px;
+}
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px,1fr)); gap: 12px; margin: 10px 0; }
+.form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #8b949e; }
+table.kv td:first-child { color: #8b949e; width: 200px; }
+#preview-box { margin-top: 16px; border: 1px solid #30363d; border-radius: 8px; padding: 16px; background: #161b22; }
+
+/* Clickable log rows */
+tr.logrow { cursor: pointer; }
+tr.logrow:hover td { background: #1c2330; }
+
+/* Modal */
+.modal-overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.6);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 5vh 16px; z-index: 1000; overflow: auto;
+}
+/* 2-class selector beats `.modal-overlay` so the hidden state always wins */
+.modal-overlay.hidden { display: none; }
+.modal-box {
+  background: #0d1117; border: 1px solid #30363d; border-radius: 10px;
+  width: min(720px, 100%); padding: 18px 20px; box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+}
+.modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.modal-head h3 { margin: 0; font-size: 15px; }
+.modal-x { background: #21262d; padding: 4px 10px; }
+.modal-box h4 { font-size: 13px; color: #8b949e; margin: 14px 0 4px; }
+table.detail { font-size: 12px; }
+table.detail th { font-weight: 600; }
+.modal-box code { background: #161b22; padding: 1px 5px; border-radius: 4px; word-break: break-all; }
