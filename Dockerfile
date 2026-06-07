@@ -2,33 +2,38 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Cài dependencies hệ thống
+# System deps (presidio/spacy build, lxml for docx, OpenCV runtime for EasyOCR).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    libgl1 \
+    libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Cài Python packages
+# Python packages
 COPY requirements.txt .
+# CPU-only torch/torchvision FIRST: the default PyPI torch bundles multi-GB CUDA
+# libraries we don't use (this is a CPU deployment). Installing the cpu wheels up
+# front keeps the image small and lets EasyOCR reuse them.
+RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Download spacy model (cho Presidio)
+# spaCy model for Presidio (detection behaviour unchanged)
 RUN python -m spacy download en_core_web_sm
 
-# Copy toàn bộ source
+# Pre-download EasyOCR (vi+en) models so the first request doesn't stall on a
+# multi-second model download and there's no runtime network dependency.
+RUN python -c "import easyocr; easyocr.Reader(['vi','en'], gpu=False)"
+
+# Source
 COPY . .
 
-# Tạo thư mục log
 RUN mkdir -p logs
 
 ENV PYTHONPATH=/app
 
-EXPOSE 8080 9000
+# 4000 gateway front · 4111 litellm (internal) · 8000 DLP service · 9000 dashboard
+EXPOSE 4000 4111 8000 9000
 
-# confdir matches the ./certs volume mount in docker-compose so the mitmproxy CA
-# persists across rebuilds (running as root, $HOME/.mitmproxy would be /root/...,
-# which the volume does NOT cover — pin it explicitly here).
-CMD ["mitmdump", \
-     "--listen-host", "0.0.0.0", \
-     "--listen-port", "8080", \
-     "--set", "confdir=/home/mitmproxy/.mitmproxy", \
-     "-s", "addons/dlp_addon.py"]
+# One image, four roles. docker-compose overrides `command` per service.
+# Default: the DLP Service.
+CMD ["python", "-m", "dlp_service.app"]

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Portal — DLP Gateway Demo (Máy 1)</title>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --muted:#94a3b8; --txt:#e2e8f0;
+          --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --block:#ef4444; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Roboto, sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:16px 24px; background:var(--panel); border-bottom:1px solid #334155; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:13px; }
+  .wrap { max-width:900px; margin:0 auto; padding:20px; }
+  .cfg { display:grid; grid-template-columns: 1fr 1fr 160px; gap:10px; margin-bottom:18px; }
+  .cfg label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  input, select, textarea, button { font:inherit; }
+  input, select, textarea {
+    width:100%; padding:9px 11px; background:#0b1222; color:var(--txt);
+    border:1px solid #334155; border-radius:8px; }
+  textarea { resize:vertical; min-height:90px; }
+  .card { background:var(--panel); border:1px solid #334155; border-radius:12px;
+          padding:16px; margin-bottom:18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  button { background:var(--accent); color:#06283d; border:0; padding:10px 16px;
+           border-radius:8px; font-weight:600; cursor:pointer; }
+  button.secondary { background:#334155; color:var(--txt); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .hint { color:var(--muted); font-size:12px; margin-top:8px; }
+  #log { white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,
+         SFMono-Regular, Menlo, monospace; font-size:13px; background:#0b1222;
+         border:1px solid #334155; border-radius:10px; padding:14px; min-height:120px; }
+  .tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px;
+         font-weight:700; }
+  .tag.allow { background:rgba(34,197,94,.15); color:var(--ok); }
+  .tag.redact { background:rgba(245,158,11,.15); color:var(--warn); }
+  .tag.block { background:rgba(239,68,68,.15); color:var(--block); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛡️ AI Portal — Cổng DLP (Máy 1 → Gateway)</h1>
+  <p>Client chỉ gọi vào <b>Gateway</b>. Mọi prompt &amp; file đều qua DLP trước khi tới nhà cung cấp AI.</p>
+</header>
+
+<div class="wrap">
+  <div class="cfg">
+    <div>
+      <label>Gateway base URL</label>
+      <input id="gateway" value="http://localhost:4000" />
+    </div>
+    <div>
+      <label>API key (gateway / litellm)</label>
+      <input id="apikey" value="sk-admin-1234" />
+    </div>
+    <div>
+      <label>Model</label>
+      <select id="model">
+        <option value="gpt-4o">gpt-4o</option>
+        <option value="claude">claude</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>💬 Gửi prompt (chat)</h2>
+    <textarea id="prompt" placeholder="Nhập prompt… thử cả prompt sạch và prompt có CCCD/email/thẻ để thấy redact/block."></textarea>
+    <div class="row" style="margin-top:10px">
+      <button id="sendBtn">Gửi prompt</button>
+      <button class="secondary" id="fillClean">Mẫu sạch</button>
+      <button class="secondary" id="fillPII">Mẫu có PII</button>
+    </div>
+    <div class="hint">Redact diễn ra ở phía server (model chỉ thấy bản đã che). Hành động redact/block xem chi tiết ở Dashboard (cổng 9000).</div>
+  </div>
+
+  <div class="card">
+    <h2>📎 Upload file (/v1/files)</h2>
+    <div class="row">
+      <input type="file" id="file" />
+      <button id="uploadBtn">Upload</button>
+    </div>
+    <div class="hint">File mật đã enroll trong Dashboard sẽ bị BLOCK (khớp hash/fingerprint) ngay tại bước upload.</div>
+  </div>
+
+  <div class="card">
+    <h2>📋 Kết quả</h2>
+    <div id="log">Chưa có gì.</div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+
+function gateway() { return $("gateway").value.replace(/\/+$/, ""); }
+function authHeaders(extra) {
+  return Object.assign({ "Authorization": "Bearer " + $("apikey").value }, extra || {});
+}
+function tag(verdict) {
+  return `<span class="tag ${verdict}">${verdict.toUpperCase()}</span>`;
+}
+function log(html) { logEl.innerHTML = html; }
+function busy(b) { $("sendBtn").disabled = b; $("uploadBtn").disabled = b; }
+
+$("fillClean").onclick = () =>
+  $("prompt").value = "Chào bạn, hãy tóm tắt 1 câu về lợi ích của việc đọc sách.";
+$("fillPII").onclick = () =>
+  $("prompt").value = "Soạn email xác nhận. CCCD của tôi là 079201234567, " +
+                      "email nhanvien@congty.vn, số thẻ 4111 1111 1111 1111.";
+
+async function sendPrompt() {
+  const prompt = $("prompt").value.trim();
+  if (!prompt) return;
+  busy(true);
+  log("⏳ Đang gửi tới gateway…");
+  try {
+    const res = await fetch(gateway() + "/v1/chat/completions", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        model: $("model").value,
+        messages: [{ role: "user", content: prompt }],
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 403) {
+      const m = (body.error || body.detail || {});
+      log(`${tag("block")}\n${m.message || JSON.stringify(body, null, 2)}` +
+          `\n\nentities: ${JSON.stringify(m.pii_types || {})}` +
+          (m.event_id ? `\nevent_id: ${m.event_id}` : ""));
+    } else if (res.ok) {
+      const answer = body.choices?.[0]?.message?.content ?? JSON.stringify(body, null, 2);
+      log(`${tag("allow")} (redact nếu có sẽ áp ở server)\n\n${answer}`);
+    } else {
+      log(`⚠️ HTTP ${res.status}\n${JSON.stringify(body, null, 2)}`);
+    }
+  } catch (e) {
+    log("⚠️ Không kết nối được gateway: " + e);
+  } finally {
+    busy(false);
+  }
+}
+
+async function uploadFile() {
+  const f = $("file").files[0];
+  if (!f) { log("Chọn một file trước đã."); return; }
+  busy(true);
+  log("⏳ Đang upload & quét DLP…");
+  try {
+    const fd = new FormData();
+    fd.append("file", f);
+    fd.append("purpose", "assistants");
+    const res = await fetch(gateway() + "/v1/files", {
+      method: "POST", headers: authHeaders(), body: fd,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 403) {
+      const m = (body.error || body.detail || {});
+      log(`${tag("block")}\n${m.message || JSON.stringify(body, null, 2)}` +
+          `\n\ninfected: ${JSON.stringify(m.infected_files || [], null, 2)}`);
+    } else if (res.ok) {
+      log(`${tag("allow")} — file đã qua DLP\nfile_id: ${body.id || "(n/a)"}\n\n` +
+          JSON.stringify(body, null, 2));
+    } else {
+      log(`⚠️ HTTP ${res.status}\n${JSON.stringify(body, null, 2)}`);
+    }
+  } catch (e) {
+    log("⚠️ Không upload được: " + e);
+  } finally {
+    busy(false);
+  }
+}
+
+$("sendBtn").onclick = sendPrompt;
+$("uploadBtn").onclick = uploadFile;
+</script>
+</body>
+</html>

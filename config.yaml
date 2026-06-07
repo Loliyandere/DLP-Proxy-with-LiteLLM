@@ -1,0 +1,73 @@
+# config.yaml — LiteLLM Proxy (the "AI Gateway" brain for chat/completion calls)
+# ----------------------------------------------------------------------------
+# Run on MÁY 2, INTERNAL port 4111. The thin front door (gateway/front.py, port
+# 4000) sits in front of it and is the only port the client talks to.
+#
+#   client → gateway-front :4000 → litellm :4111 → OpenAI / Anthropic
+#                    │                   │
+#                    │ /v1/files         │ chat guardrail
+#                    └──── DLP /scan ←────┘  (both call the DLP Service :8000)
+#
+# Start with:  litellm --config config.yaml --host 0.0.0.0 --port 4111
+# (PYTHONPATH must include the repo root so `litellm_hooks` is importable.)
+
+model_list:
+  # ── OpenAI ────────────────────────────────────────────────────────────────
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY      # never hard-coded — read from env
+
+  # ── Anthropic ─────────────────────────────────────────────────────────────
+  # Adjust the model id to one your ANTHROPIC_API_KEY can access if needed.
+  - model_name: claude
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+# Tell LiteLLM which provider handles /v1/files uploads. Without this, LiteLLM
+# returns "files_settings is not set" (500). DLP has ALREADY scanned the bytes at
+# the front door by the time the upload reaches here.
+files_settings:
+  - custom_llm_provider: openai
+    api_key: os.environ/OPENAI_API_KEY
+  - custom_llm_provider: anthropic
+    api_key: os.environ/ANTHROPIC_API_KEY
+
+litellm_settings:
+  # Register the THIN DLP guardrail (a CustomLogger instance). All detection
+  # happens out-of-process in the DLP Service; this hook only calls /scan and
+  # enforces the verdict (block / redact / allow). See litellm_hooks/dlp_guardrail.py
+  callbacks: ["litellm_hooks.dlp_guardrail.dlp_guardrail_instance"]
+  # Be tolerant of provider-specific params the client may send.
+  drop_params: true
+
+general_settings:
+  # Required for the LiteLLM Admin UI (/ui) + virtual-key management. Clients
+  # (and the front-door pass-through) must now send THIS key — or a virtual key
+  # created in the UI — as `Authorization: Bearer <key>`, else 401.
+  master_key: os.environ/LITELLM_MASTER_KEY
+  #
+  # NOTE: the DB-backed Admin UI (virtual keys, spend, logs) is wired via ENV,
+  # NOT here, so this same config also boots in no-DB host mode (run_machine2.sh):
+  #   • docker-compose sets DATABASE_URL + STORE_MODEL_IN_DB and uses the
+  #     Prisma-ready ghcr.io/berriai/litellm-database image for the litellm
+  #     service (LiteLLM reads DATABASE_URL from the environment automatically).
+  #   • host mode leaves DATABASE_URL unset → no-DB mode (master_key still
+  #     enforced; UI key-management unavailable).
+  #
+  # ── Forcing ALL traffic through the proxy ────────────────────────────────
+  # LiteLLM cannot force employee laptops to use it — that is an EGRESS CONTROL
+  # concern, not a proxy setting. In production:
+  #   • point each client's OpenAI base_url at the gateway (necessary), AND
+  #   • block all other outbound 443 to api.openai.com / api.anthropic.com at
+  #     the firewall so the gateway is the ONLY path out (sufficient).
+  # See README "Giả định production".
+
+# ── /v1/files chokepoint ─────────────────────────────────────────────────────
+# IMPORTANT: file-upload DLP is NOT handled here. LiteLLM guardrails do not
+# reliably run on /v1/files, and the bytes are gone by the time a chat request
+# references a file_id. The thin front door (gateway/front.py) scans upload bytes
+# at :4000 BEFORE they ever reach this proxy. Do not rely on this config to scan
+# files — that chokepoint is deliberately external. (Alternative pass-through
+# routing inside LiteLLM was considered and rejected for that reason.)

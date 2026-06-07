@@ -1,63 +1,135 @@
+# docker-compose.yml — MÁY 2 (Server): gateway + DLP + dashboard
+# ----------------------------------------------------------------------------
+# Four processes, deliberately SEPARATE (the gateway and the DLP brain never
+# share a process):
+#
+#   gateway-front :4000  ← the ONLY client-facing port (thin file chokepoint +
+#                          transparent proxy)
+#   litellm       :4111  ← AI gateway brain (chat guardrail), INTERNAL only
+#   dlp-service   :8000  ← all detection logic (POST /scan)
+#   dashboard     :9000  ← enroll confidential docs, view logs/stats
+#
+# Bring up:  docker compose up --build
+# The client (Máy 1) lives in ./client and has its own docker-compose.client.yml.
+
 services:
 
-  # ── Service 1: DLP Proxy ─────────────────────────────────────────────────
-  dlp-proxy:
+  # ── DLP Service (detection brain) ────────────────────────────────────────
+  dlp-service:
     build: .
-    image: ai-dlp-proxy:latest   # tag so the dashboard can reuse this image
-    container_name: ai-dlp-proxy
+    image: ai-dlp:latest            # tag so the other roles reuse this image
+    container_name: ai-dlp-service
     restart: unless-stopped
-    ports:
-      - "8080:8080"     # proxy
-      - "8081:8081"     # mitmweb UI (chỉ dùng khi override CMD bên dưới)
-    volumes:
-      - ./logs:/app/logs          # log ra host để xem dễ
-      - ./config:/app/config      # hot-reload terms.txt không cần rebuild
-      - ./certs:/home/mitmproxy/.mitmproxy  # giữ lại cert giữa các lần restart
-    env_file:
-      - .env
+    command: python -m dlp_service.app
+    env_file: [.env]
     environment:
       - PYTHONPATH=/app
-    networks:
-      - dlp-net
+      - DLP_SERVICE_HOST=0.0.0.0
+      - DLP_SERVICE_PORT=8000
+      # DEBUG: ghi text OCR trích được ra ./logs/ocr_debug.log để soi ảnh không
+      # bắt được PII. Lưu RAW TEXT (có thể chứa PII) → chỉ bật khi cần debug.
+      - DLP_OCR_DEBUG=false
+    volumes:
+      - ./config:/app/config        # shared with dashboard (enroll takes effect live)
+      - ./logs:/app/logs            # shared audit log
+    ports:
+      # 0.0.0.0 is a DEMO loosening so you can curl /scan from the host. In
+      # production keep the DLP Service off the public network (localhost / mesh).
+      - "8000:8000"
+    networks: [dlp-net]
 
-  # ── Service 2: Admin Dashboard ───────────────────────────────────────────
-  # Reuses the proxy image (already has fastapi/uvicorn + source). Published
-  # ONLY to the host's localhost (127.0.0.1) — never exposed to the LAN.
-  # Shares ./config + ./logs with the proxy so enrollments take effect live.
+  # ── LiteLLM gateway brain (chat guardrail) — INTERNAL, not published ──────
+  # Uses the official Prisma-ready image so the DB-backed Admin UI (/ui) works
+  # out of the box (our own slim image installs litellm[proxy] but not Prisma).
+  # We mount the repo read-only so the THIN guardrail hook + config.yaml load;
+  # the hook only needs httpx/fastapi/litellm, all present in this image.
+  litellm:
+    image: ghcr.io/berriai/litellm-database:main-stable
+    container_name: ai-dlp-litellm
+    restart: unless-stopped
+    command: ["--config", "/workspace/config.yaml", "--host", "0.0.0.0", "--port", "4111"]
+    env_file: [.env]
+    environment:
+      - PYTHONPATH=/workspace        # so `litellm_hooks.dlp_guardrail` imports
+      - DLP_SCAN_URL=http://dlp-service:8000/scan
+      - STORE_MODEL_IN_DB=true       # let the Admin UI manage models (needs DB)
+      # Public gateway URL so UI login redirects/links go through the front door
+      # (not LiteLLM's internal :4111). Override in .env for cross-machine access.
+      - PROXY_BASE_URL=${PROXY_BASE_URL:-http://localhost:4000}
+      # DATABASE_URL, LITELLM_MASTER_KEY, UI_USERNAME, UI_PASSWORD come from .env
+      # (env_file above). LiteLLM auto-reads DATABASE_URL → runs Admin UI + keys.
+    volumes:
+      - ./:/workspace:ro             # repo: litellm_hooks/ + config.yaml
+    depends_on:
+      dlp-service:
+        condition: service_started
+      litellm-db:
+        condition: service_healthy
+    networks: [dlp-net]
+
+  # ── Gateway front door (thin) — the client-facing port ───────────────────
+  gateway-front:
+    image: ai-dlp:latest
+    pull_policy: never              # reuse the locally built image; never pull
+    container_name: ai-dlp-gateway
+    restart: unless-stopped
+    command: python -m gateway.front
+    env_file: [.env]
+    environment:
+      - PYTHONPATH=/app
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_PORT=4000
+      - LITELLM_URL=http://litellm:4111
+      - DLP_SCAN_URL=http://dlp-service:8000/scan
+    depends_on: [litellm, dlp-service]
+    ports:
+      - "4000:4000"                 # client (Máy 1) points base_url here
+    networks: [dlp-net]
+
+  # ── Admin dashboard ──────────────────────────────────────────────────────
   dashboard:
-    image: ai-dlp-proxy:latest
+    image: ai-dlp:latest
+    pull_policy: never              # reuse the locally built image; never pull
     container_name: ai-dlp-dashboard
     restart: unless-stopped
     command: python -m dashboard.app
-    volumes:
-      - ./logs:/app/logs
-      - ./config:/app/config
-    env_file:
-      - .env
+    env_file: [.env]
     environment:
       - PYTHONPATH=/app
-      - DLP_DASHBOARD_HOST=0.0.0.0   # bind all interfaces INSIDE the container…
-    ports:
-      - "127.0.0.1:9000:9000"        # …but publish only to host localhost
-    depends_on:
-      - dlp-proxy
-    networks:
-      - dlp-net
-
-  # ── Service 2: PAC Server ────────────────────────────────────────────────
-  pac-server:
-    image: python:3.11-slim
-    container_name: ai-dlp-pac
-    restart: unless-stopped
-    working_dir: /pac
+      - DLP_DASHBOARD_HOST=0.0.0.0  # bind all ifaces INSIDE the container…
     volumes:
-      - ./pac:/pac                # mount thư mục pac/
+      - ./config:/app/config
+      - ./logs:/app/logs
     ports:
-      - "8000:8000"               # phục vụ file .pac
-    command: python3 -m http.server 8000 --bind 0.0.0.0
-    networks:
-      - dlp-net
+      # …published on 0.0.0.0 so an admin on Máy 1 can reach it — DEMO loosening.
+      # Production: publish to 127.0.0.1 only and reach it via tunnel/VPN, and set
+      # DLP_DASHBOARD_PASSWORD.
+      - "9000:9000"
+    depends_on: [dlp-service]
+    networks: [dlp-net]
+
+  # ── Postgres for the LiteLLM Admin UI (virtual keys, spend, request logs) ──
+  # INTERNAL only — never published. Reach the UI via the front door: :4000/ui
+  litellm-db:
+    image: postgres:16-alpine
+    container_name: ai-dlp-litellm-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-litellm}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-litellm}
+      - POSTGRES_DB=${POSTGRES_DB:-litellm}
+    volumes:
+      - litellm-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-litellm} -d ${POSTGRES_DB:-litellm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [dlp-net]
 
 networks:
   dlp-net:
     driver: bridge
+
+volumes:
+  litellm-db-data:

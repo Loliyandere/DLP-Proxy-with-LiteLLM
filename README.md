@@ -1,49 +1,117 @@
-# AI DLP Proxy
+# AI DLP Gateway
 
-A man-in-the-middle proxy that enforces **Data Loss Prevention (DLP)** on traffic to **ChatGPT** and **Claude**. It inspects prompts and file uploads in real time, then **redacts**, **blocks**, or **logs** sensitive data according to configurable rules — with optional Telegram alerts.
+An **AI Gateway** that enforces **Data Loss Prevention (DLP)** on traffic to LLM
+providers (**OpenAI**, **Anthropic**). Employees point their AI client at the
+gateway instead of calling the provider directly; every prompt and every uploaded
+file is scanned and then **allowed**, **redacted**, or **blocked** according to
+configurable rules — with a privacy-preserving audit trail and optional Telegram
+alerts.
 
-Built on [mitmproxy](https://mitmproxy.org/) + [Microsoft Presidio](https://microsoft.github.io/presidio/), with custom Vietnamese PII recognizers and FlashText keyword matching for internal terms.
+Detection is built on [Microsoft Presidio](https://microsoft.github.io/presidio/)
++ custom Vietnamese PII recognizers + FlashText keyword matching + document
+hashing/fingerprinting. The gateway transport is [LiteLLM](https://docs.litellm.ai/).
 
----
-
-## What it does
-
-- **Text prompts** — detects PII and internal keywords, then redacts / blocks / logs per rule.
-- **File uploads** — extracts text from PDF / DOCX / XLSX / source files and scans the content. Blocks the upload if it contains internal terms or sensitive PII.
-- **Confidential documents** — blocks uploads that match an enrolled confidential file by **exact SHA256 hash** or by **content fingerprint** (containment similarity), even when the file has been lightly edited or embedded into a larger document.
-- **Audit trail** — every event is written to privacy-preserving JSON Lines logs (PII values are never stored).
-- **Alerting** — sends a Telegram message when a configured entity is detected.
-- **Admin dashboard** — a localhost FastAPI app to watch logs/stats and enroll confidential documents.
-
-Supported providers: **ChatGPT** (`chatgpt.com`, `openai.com`) and **Claude** (`claude.ai`, `anthropic.com`). Other AI platforms are intentionally out of scope.
+> **This replaces the old mitmproxy design.** The project no longer intercepts
+> the browser's TLS (no PAC file, no CA certificate, no WebSocket inspection).
+> It is now an **explicit gateway**: the client is configured to call it.
 
 ---
 
-## How it works
+## Architecture (two machines)
 
-Traffic is routed through the proxy via a PAC file. Each request is classified into one of three flows:
+The gateway and the DLP brain are **separate processes** that talk over HTTP. The
+gateway is thin; all the "intelligence" lives in the DLP Service.
 
-| Flow | Trigger | Action |
-|------|---------|--------|
-| **LUỒNG 0** | ChatGPT 2-step upload — pre-signed Azure CDN `PUT` (`*.oaiusercontent.com`) | The response hook registers the upload URL; the request hook scans the raw file bytes before they leave. |
-| **LUỒNG 1** | Direct file-upload endpoint (Claude multipart, ChatGPT direct) | Extract text → scan (FlashText + Presidio) → block if sensitive. |
-| **LUỒNG 2** | Text / JSON prompt (both providers) | Recursively scan prompt fields → redact / block / log per rule. |
+```
+MÁY 1 — Client / Portal                 MÁY 2 — Server
+┌────────────────────────┐              ┌──────────────────────────────────────────────┐
+│ Web UI (client/        │              │  gateway-front  :4000  ← ONLY client-facing   │
+│   index.html)          │   HTTPS/TCP  │    • POST /v1/files → scan bytes, then forward│
+│ or demo_send.py        │ ───────────► │    • else → transparent proxy ──┐             │
+│ (OpenAI SDK,           │   :4000      │                                 ▼             │
+│  base_url = gateway)   │              │  litellm        :4111 (internal)              │
+└────────────────────────┘              │    • chat guardrail hook ───────┐             │
+                                        │                                 ▼             │
+                                        │  dlp-service    :8000   POST /scan            │
+                                        │    • PII + hash + fingerprint + rules         │
+                                        │    • audit log (no raw PII) + Telegram        │
+                                        │                                               │
+                                        │  dashboard      :9000   enroll / logs / stats │
+                                        └───────────────────────────────────────────────┘
+                                                    │                    │
+                                                    ▼                    ▼
+                                              OpenAI API           Anthropic API
+```
 
-### Detection layers
+| Process | Port | Role |
+|---|---|---|
+| **gateway-front** | `4000` | Thin front door. The only port clients use. Scans `/v1/files` bytes via DLP; transparently proxies everything else to LiteLLM. **No DLP logic of its own.** |
+| **litellm** | `4111` (internal) | The AI gateway brain. A thin guardrail hook scans prompt text via DLP before forwarding to the provider. |
+| **dlp-service** | `8000` | All detection logic behind `POST /scan`. Wraps the unchanged `dlp/*` engine. |
+| **dashboard** | `9000` | Admin UI: enroll confidential docs, view logs/stats. Shares `config/` + `logs/` with the DLP Service. |
 
-1. **FlashText** — exact, case-insensitive match against internal keywords in `config/terms.txt`. Any hit → `STATIC_TERM`.
-2. **Presidio (ML)** — entity recognition for emails, phones, credit cards, IPs, URLs.
-3. **Vietnamese recognizers** — custom patterns for CCCD/CMND, phone, tax code, passport, bank account, license plate, BHYT.
+**Why two chokepoints?** A chat request that references an uploaded file only
+carries a `file_id` — the bytes are already gone. So large files must be scanned
+at **upload time**. LiteLLM guardrails don't reliably run on `/v1/files`, so the
+front door scans upload bytes itself before LiteLLM ever sees them. Prompt text is
+scanned by the LiteLLM guardrail. Both call the same `/scan`.
 
-> File-content scanning uses a **restricted** entity set (no `PERSON` / `LOCATION` / `ORGANIZATION` / `DATE_TIME`) to avoid false positives on document text and Azure SAS-token timestamps.
+### Design principles (enforced)
 
-On **file uploads** (LUỒNG 0 and LUỒNG 1), two confidential-document layers run **before** the layers above, on each file's raw bytes, in this order:
+1. **Gateway and DLP are separate processes**, communicating over HTTP. No DLP
+   logic is embedded in the gateway process.
+2. **The guardrail/front are thin** — they only gather content, call `/scan`, and
+   enforce the verdict. All decisions come from the DLP Service.
+3. **Fail-closed** — if the DLP Service times out or errors, the request is
+   **blocked** (`DLP_FAIL_MODE=closed`, the default; configurable timeout).
+4. **Detection behaviour is unchanged** — Presidio / recognizers / fingerprint
+   logic is wrapped behind the API, not modified.
+5. **Files are scanned at the right place** — raw bytes at `/v1/files` upload time.
 
-0a. **Confidential file hash** (`CONFIDENTIAL_FILE_HASH`) — SHA256 of the raw bytes is compared against `config/confidential_hashes.json`. This runs first because it works **even when no text can be extracted** (e.g. image-only / scanned PDFs).
+---
 
-0b. **Document fingerprint** (`CONFIDENTIAL_DOCUMENT_FINGERPRINT`) — the extracted text is fingerprinted and compared against `config/document_fingerprints.json` using containment similarity.
+## The `/scan` contract (DLP Service)
 
-A match in either layer blocks the upload immediately (audit + alert); otherwise the file falls through to the FlashText / Presidio / VN content scan unchanged.
+```
+POST /scan
+  request : { "text": str|null,
+              "files": [ { "filename": str, "content_b64": str, "mime": str } ],
+              "context": { "source": "chat"|"files", "host": str, ... } }
+  response: { "verdict": "allow"|"redact"|"block",
+              "redacted_text": str|null,           # set when verdict == redact
+              "findings": [ { "type", "method", "score" } ],   # no raw values
+              "pii_types": { ENTITY: count },
+              "infected_files": [ ... ],
+              "event_id": str|null }
+```
+
+Verdict policy (preserves the original behaviour):
+
+- **Any** detection inside a **file** → `block` (a binary can't be safely redacted
+  mid-flight).
+- **Text** detection → the strongest `rules.yaml` action: `block` > `redact` > `log`.
+- Nothing detected → `allow` (and nothing is logged).
+
+### Detection layers (unchanged)
+
+1. **FlashText** — exact, case-insensitive match against `config/terms.txt`. Any
+   hit → `STATIC_TERM`.
+2. **Presidio (ML)** — emails, phones, credit cards, IPs, URLs.
+3. **Vietnamese recognizers** — CCCD/CMND, phone, tax code, passport, bank
+   account, license plate, BHYT.
+
+> File-content scanning uses a **restricted** entity set (no `PERSON` /
+> `LOCATION` / `ORGANIZATION` / `DATE_TIME`) to avoid false positives on document
+> text.
+
+On **files**, two confidential-document layers run **before** the above, on the
+raw bytes, in order:
+
+- **Confidential file hash** (`CONFIDENTIAL_FILE_HASH`) — SHA256 of the bytes vs
+  `config/confidential_hashes.json`. Runs first because it works even when no text
+  can be extracted (image-only / scanned PDFs).
+- **Document fingerprint** (`CONFIDENTIAL_DOCUMENT_FINGERPRINT`) — extracted text
+  fingerprinted and compared by containment vs `config/document_fingerprints.json`.
 
 ---
 
@@ -51,185 +119,184 @@ A match in either layer blocks the upload immediately (audit + alert); otherwise
 
 ### 1. Configure environment
 
-Copy the example below into `.env` and fill in your Telegram credentials (see [Telegram setup](#telegram-alerts)):
-
-```ini
-# DLP core
-DLP_MODE=redact                 # log | redact | block (fallback when no rule matches)
-DLP_LOG_DIR=logs
-DLP_LOG_ROTATE=daily
-DLP_LOG_MAX_DAYS=30
-DLP_SERVICE_NAME=ai-dlp-proxy
-
-# Presidio (ML)
-DLP_PRESIDIO_ENABLED=true
-DLP_PRESIDIO_THRESHOLD=0.60
-DLP_PRESIDIO_LANGUAGE=en
-DLP_SPACY_MODEL=en_core_web_sm
-DLP_PRESIDIO_ENTITIES=EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IP_ADDRESS,URL,VN_CCCD,VN_PHONE,VN_TAX_CODE,VN_PASSPORT,VN_BANK_ACCOUNT,VN_LICENSE_PLATE,VN_BHYT
-
-# Telegram alerts
-DLP_TELEGRAM_TOKEN=your-bot-token
-DLP_TELEGRAM_CHAT_ID=your-chat-id
-DLP_ALERT_THRESHOLD=1
-DLP_ALERT_DEBOUNCE_SEC=60
-DLP_ALERT_MODE=all              # all | block_only
+```bash
+cp .env.example .env
+# Fill in OPENAI_API_KEY / ANTHROPIC_API_KEY (and Telegram, optionally).
 ```
 
-> `.env` is gitignored — never commit real tokens.
+Keys are read from the environment by LiteLLM (`os.environ/OPENAI_API_KEY`) — they
+are **never hard-coded**. `.env` is gitignored.
 
-### 2. Start the services
+### 2. Start MÁY 2 (the server)
 
 ```bash
-docker compose up -d --build
+docker compose up --build
 ```
 
-This launches two containers:
+This starts four containers: `gateway-front` (4000), `litellm` (4111, internal),
+`dlp-service` (8000), `dashboard` (9000).
 
-| Service | Port | Purpose |
-|---------|------|---------|
-| `ai-dlp-proxy` | `8080` | The mitmproxy DLP proxy |
-| `ai-dlp-pac`   | `8000` | Serves the PAC file |
+> Prefer running on the host (e.g. for debugging)? Use `./run_machine2.sh`, which
+> launches the same four processes directly.
 
-### 3. Point the client through the proxy
+### 3. Use it from MÁY 1 (the client)
 
-Edit `pac/proxy.pac` so the `PROXY` line matches your host's LAN IP:
+```bash
+# Option A — web UI
+docker compose -f docker-compose.client.yml up        # http://localhost:3000
+#   (in the UI, set Gateway base URL to http://<MAY2_IP>:4000)
 
-```javascript
-var proxy = "PROXY 192.168.x.x:8080";
+# Option B — script
+export GATEWAY_URL=http://<MAY2_IP>:4000
+export GATEWAY_API_KEY=sk-admin-1234     # = LITELLM_MASTER_KEY (or a virtual key)
+python3 client/demo_send.py --model gpt-4o
 ```
 
-On the client machine, set the **automatic proxy configuration URL** to:
+The client's OpenAI `base_url` points at `http://<MAY2_IP>:4000/v1` — **the
+gateway, never the provider.** The proxy enforces a master key, so the client
+must send `LITELLM_MASTER_KEY` (or a virtual key from the Admin UI) — see below.
 
-```
-http://<proxy-host-ip>:8000/proxy.pac
-```
+---
 
-Only ChatGPT / Claude / their CDN hosts are routed through the proxy; everything else goes `DIRECT`.
+## Three demo scenarios
 
-### 4. Install the mitmproxy CA certificate
+| # | Input | Expected verdict | Why |
+|---|-------|------------------|-----|
+| **(a)** | A clean prompt ("tóm tắt lợi ích đọc sách") | **allow** | No PII / keywords detected; forwarded to the provider. |
+| **(b)** | A prompt with PII (`CCCD 079201234567`, email, credit card) | **redact** or **block** | Per `rules.yaml`: `EMAIL_ADDRESS`→redact, `VN_CCCD`/`CREDIT_CARD`→block. Strongest action wins. |
+| **(c)** | A file enrolled as confidential (via the dashboard), uploaded with `files.create` | **block** | Bytes match an enrolled SHA256 **hash** or **fingerprint** at upload time — never reaches the provider. |
 
-On the client, visit **http://mitm.it** (while the proxy is active) and install the certificate for your OS/browser so HTTPS interception is trusted.
+Walkthrough for (c):
+1. Open the dashboard → **Enroll tài liệu mật** → upload the secret file → confirm.
+2. From the client: `python3 client/demo_send.py --file ./that_secret.pdf`.
+3. The gateway front door returns **403** with a Vietnamese block message; the
+   event appears in the dashboard.
+
+Watch results live in the **dashboard** (`http://<MAY2_IP>:9000`) → Realtime logs.
+
+---
+
+## Production assumptions
+
+Pointing the client at the gateway is the **necessary** condition. It is **not
+sufficient** on its own — a determined user could call the provider directly.
+
+> **Egress control is the sufficient condition.** In production, an egress
+> firewall must block all outbound traffic to `api.openai.com` /
+> `api.anthropic.com` (and provider CDNs) **except** from the gateway host. Then
+> the gateway is the only path out, and DLP cannot be bypassed.
+
+Other production hardening (demo loosens these — see comments in
+`docker-compose.yml`):
+
+- Bind `dlp-service` and `dashboard` to localhost / a private network; reach them
+  over a tunnel/VPN. The demo binds `0.0.0.0` for convenience.
+- Set `DLP_DASHBOARD_PASSWORD`. `LITELLM_MASTER_KEY` is enabled by default (below).
+- Keep `DLP_FAIL_MODE=closed`.
+
+---
+
+## LiteLLM Admin UI
+
+LiteLLM ships its own admin panel (virtual keys, spend, request logs) — separate
+from the DLP dashboard (`:9000`). `config.yaml` enables it via `master_key`.
+
+**With Docker (full UI).** The compose `litellm` service uses the official
+Prisma-ready image `ghcr.io/berriai/litellm-database` (our slim image installs
+`litellm[proxy]` but not Prisma) and an internal **`litellm-db`** Postgres:
+
+1. In `.env` set `LITELLM_MASTER_KEY`, `UI_USERNAME`, `UI_PASSWORD` (keep
+   `DATABASE_URL` / `POSTGRES_*` consistent).
+2. `docker compose up --build`.
+3. Open **`http://<MAY2_IP>:4000/ui`** — the front door transparently proxies
+   `/ui` to LiteLLM (internal; port `4111` is not published). Log in with
+   `UI_USERNAME` / `UI_PASSWORD`.
+
+**Host mode (`run_machine2.sh`).** No Prisma → LiteLLM boots in **no-DB mode**:
+the `/ui` login page loads and `master_key` is enforced, but virtual-key/spend
+management is unavailable. The script drops the compose-only `DATABASE_URL`
+automatically; point it at a reachable Postgres to enable the full UI.
+
+Because `master_key` is on, **every client request must carry it** (or a virtual
+key created in the UI) as `Authorization: Bearer <key>`. The demo client defaults
+to `sk-admin-1234`; change both `LITELLM_MASTER_KEY` and the client key together.
+
+> ⚠️ Reaching `/ui` through the public front door means anyone who can hit the
+> gateway sees the admin login. In production, restrict `/ui` (block it at the
+> front door or expose LiteLLM admin only over a private network/VPN).
 
 ---
 
 ## Configuration
 
 ### Internal keywords — `config/terms.txt`
-
-One term per line. Any match blocks the request as `STATIC_TERM`. Hot-reloaded on change.
-
-```
-Project Phoenix
-super_secret_token
-internal_api_gateway
-database_password
-```
+One term per line; any match blocks as `STATIC_TERM`. Hot-reloaded.
 
 ### Per-entity rules — `config/rules.yaml`
-
-Each entity maps to an `action` (`log` / `redact` / `block`) and whether it triggers a Telegram `alert`. Hot-reloaded on change.
+Each entity maps to an `action` (`log` / `redact` / `block`) and an `alert` flag.
+Hot-reloaded. Strongest action wins: `block` > `redact` > `log`.
 
 ```yaml
 rules:
-  - entity: CREDIT_CARD
-    enabled: true
-    action: block
-    alert: true
-  - entity: EMAIL_ADDRESS
-    enabled: true
-    action: redact
-    alert: false
-  # ...
+  - { entity: CREDIT_CARD,   enabled: true, action: block,  alert: true  }
+  - { entity: EMAIL_ADDRESS, enabled: true, action: redact, alert: false }
+  - { entity: VN_CCCD,       enabled: true, action: block,  alert: true  }
 ```
 
-When multiple entities are detected, the **strongest** action wins: `block` > `redact` > `log`.
+### Telegram alerts (optional)
+1. Message [@BotFather](https://t.me/BotFather) → `/newbot` → copy the token.
+2. Open `https://api.telegram.org/bot<TOKEN>/getUpdates` → copy `chat.id`.
+3. Set `DLP_TELEGRAM_TOKEN` + `DLP_TELEGRAM_CHAT_ID` in `.env`.
 
-### Telegram alerts
-
-1. Message [@BotFather](https://t.me/BotFather) → `/newbot` → copy the bot token.
-2. Send your bot a message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `chat.id`.
-3. Set `DLP_TELEGRAM_TOKEN` and `DLP_TELEGRAM_CHAT_ID` in `.env`.
-
-Alerts are debounced per `(host, action)` for `DLP_ALERT_DEBOUNCE_SEC` seconds to prevent spam.
+Debounced per `(host, action)` for `DLP_ALERT_DEBOUNCE_SEC` seconds.
 
 ---
 
-## Document fingerprinting & confidential files
+## Confidential documents & fingerprinting
 
-This feature blocks uploads of known confidential documents — both exact copies and lightly modified or partially copied versions.
-
-### How it works
-
-For each enrolled confidential document, a **fingerprint** is built once and stored:
+Blocks uploads of known confidential documents — exact copies **and** lightly
+modified or partially-pasted versions.
 
 ```
-text  ──►  normalize  ──►  word-shingle (n=5)  ──►  SHA256 each shingle  ──►  set of hashes
+text ─► normalize (NFC, lowercase, strip punct, keep VN accents)
+     ─► word-shingle (n=5) ─► SHA256 each shingle ─► set of hashes
 ```
 
-1. **Normalize** — Unicode NFC, lowercase, strip punctuation, collapse whitespace. **Vietnamese diacritics are preserved** (no accent stripping).
-2. **Shingle** — split into overlapping windows of *n* consecutive words (default `n=5`). Documents shorter than *n* words become a single shingle.
-3. **Hash** — SHA256 each shingle. The fingerprint is the **set** of those hashes. Only hashes are stored — never the original text.
-
-At upload time the candidate file is fingerprinted the same way, and similarity is measured by **containment** (not Jaccard):
+At upload, similarity is **containment** (not Jaccard):
 
 ```
-score = |A ∩ B| / |A|        A = stored confidential shingles
-                             B = uploaded candidate shingles
+score = |A ∩ B| / |A|     A = stored confidential shingles, B = candidate shingles
 ```
 
-Containment answers *"how much of the confidential document appears in this upload?"*. Because the denominator is the **stored** document, pasting the confidential text into a much larger file still scores high. If `score ≥ threshold` (default `0.35`, per-document), the upload is blocked as `CONFIDENTIAL_DOCUMENT_FINGERPRINT`.
+Because the denominator is the **stored** doc, pasting confidential text into a
+much larger file still scores high. `score ≥ threshold` (default `0.35`,
+per-document) → block. An exact SHA256 of the whole file is checked first (catches
+image-only files with no extractable text). Only hashes are stored — never the
+original text. Config files are written atomically (`temp + fsync + os.replace`).
 
-A separate **exact SHA256 hash** of the whole file (`CONFIDENTIAL_FILE_HASH`) is checked first, so identical files are caught even when no text can be extracted.
+### Enroll via the dashboard
+1. Dashboard → **Enroll tài liệu mật** → choose a file → **Xem trước** (nothing is
+   saved yet; you see SHA256 prefix, char count, shingle count).
+2. Adjust metadata (label, severity, action, threshold, shingle size) → **Xác nhận
+   enroll**. A hash entry is always added; a fingerprint entry is added when text
+   is extractable. The sample file is **never persisted**.
 
-Both entities are configured in `config/rules.yaml` (enabled, `action: block`, `alert: true`) and stored in:
+Changes take effect immediately — the DLP Service reads the config on each scan.
 
-- `config/confidential_hashes.json` — `{ "files": [ {id, sha256, filename, label, severity, action, created_at} ] }`
-- `config/document_fingerprints.json` — `{ "documents": [ {id, label, source_file, severity, action, threshold, shingle_size, fingerprints: {original: [...]}, created_at} ] }`
-
-Both files are written **atomically** (temp file + `fsync` + `os.replace`), so a crash mid-write never corrupts them.
-
-### Enrolling a confidential file (via the dashboard)
-
-1. Open the dashboard (below) → **Enroll tài liệu mật**.
-2. Choose a file and click **Xem trước** (Preview). The server returns the SHA256 prefix, extracted character count, and shingle count — **nothing is saved at this step**.
-3. Adjust metadata (label, severity, action, containment threshold, shingle size) and click **Xác nhận enroll**.
-4. The server recomputes the hash + fingerprint from the bytes and appends them to the two config files. A **hash** entry is always added (covers image-only files); a **fingerprint** entry is added when text can be extracted. The uploaded sample is **never persisted**.
-
-Changes take effect immediately — the proxy reads the config files on each upload.
-
-### Running the dashboard
-
-The dashboard is a FastAPI app bound to **localhost only**.
-
-```bash
-# from the project root
-pip install fastapi "uvicorn[standard]" python-multipart
-python -m dashboard.app                 # serves http://127.0.0.1:9000
-```
-
-Environment variables:
-
-| Var | Default | Purpose |
-|-----|---------|---------|
-| `DLP_DASHBOARD_HOST` | `127.0.0.1` | Bind address (keep on localhost) |
-| `DLP_DASHBOARD_PORT` | `9000` | Port |
-| `DLP_DASHBOARD_PASSWORD` | *(unset)* | If set, requires HTTP Basic auth (any username, this password) |
-| `DLP_DASHBOARD_MAX_UPLOAD_BYTES` | `26214400` | Max preview/enroll upload size (25 MiB) |
-
-Pages: **Overview** (stat cards), **Realtime logs** (polls every 2 s), **Enroll** (upload → preview → confirm), **Hash & Fingerprint** (list + delete). The API never returns raw document content — only metadata and hashes.
+The dashboard is FastAPI (default `127.0.0.1:9000`; the compose demo publishes it
+on `0.0.0.0`). Env: `DLP_DASHBOARD_HOST`, `DLP_DASHBOARD_PORT`,
+`DLP_DASHBOARD_PASSWORD`, `DLP_DASHBOARD_MAX_UPLOAD_BYTES`.
 
 ---
 
 ## Audit logs
 
-Events are written to `logs/dlp_audit_YYYY-MM-DD.jsonl` (one JSON object per line), rotated daily and purged after `DLP_LOG_MAX_DAYS`. Original PII values are **never** logged — only entity type, position, method, and score.
+`logs/dlp_audit_YYYY-MM-DD.jsonl`, one JSON object per line, rotated daily, purged
+after `DLP_LOG_MAX_DAYS`. Raw PII values are **never** logged — only entity type,
+position, method, score.
 
 ```bash
-# Tail today's events
 tail -f logs/dlp_audit_$(date +%F).jsonl
-
-# Show blocked uploads
 grep '"action":"block"' logs/dlp_audit_*.jsonl
 ```
 
@@ -238,60 +305,62 @@ grep '"action":"block"' logs/dlp_audit_*.jsonl
 ## Project structure
 
 ```
-addons/dlp_addon.py        # mitmproxy addon — request/response/websocket hooks (the 3 flows)
+gateway/front.py           # MÁY 2 — thin front door :4000 (file chokepoint + proxy)
+litellm_hooks/
+  dlp_guardrail.py         # MÁY 2 — thin LiteLLM guardrail (scans prompt text via /scan)
+config.yaml                # MÁY 2 — LiteLLM model_list + guardrail registration
+dlp_service/app.py         # MÁY 2 — FastAPI /scan :8000 (wraps the engine; the brain)
 dlp/
   dlp_engine.py            # FlashText + Presidio scanning, redaction, span merging
-  fingerprint_engine.py    # confidential hash + document fingerprint (normalize/shingle/containment)
+  fingerprint_engine.py    # confidential hash + document fingerprint (containment)
+  confidential_scan.py     # hash/fingerprint pre-check + stats helpers (moved out of the addon)
   rule_engine.py           # rules.yaml loader, per-entity action/alert, hot-reload
-  file_extractor.py        # PDF / DOCX / XLSX / text extraction (magic-byte detection)
+  file_extractor.py        # PDF / DOCX / XLSX / text extraction (magic-byte)
   audit_logger.py          # privacy-preserving JSONL audit logger
   alerter.py               # Telegram alerting with debounce
   recognizers/             # Vietnamese PII recognizers (CCCD, phone, tax, passport, …)
-dashboard/
-  app.py                   # FastAPI admin backend (localhost) — logs/stats/enroll
-  static/                  # plain HTML + JS frontend (no framework)
-config/
-  terms.txt                # internal keywords (FlashText)
-  rules.yaml               # per-entity DLP rules
-  confidential_hashes.json # enrolled confidential file SHA256 hashes
-  document_fingerprints.json # enrolled document fingerprints
-pac/proxy.pac              # proxy auto-config (routes ChatGPT/Claude only)
-docker-compose.yml         # proxy + PAC server
-Dockerfile
+dashboard/                 # MÁY 2 — FastAPI admin (enroll / logs / stats), shares config+logs
+client/                    # MÁY 1 — index.html (web UI) + demo_send.py (OpenAI SDK → gateway)
+config/                    # terms.txt, rules.yaml, confidential_hashes.json, document_fingerprints.json
+docker-compose.yml         # MÁY 2 — gateway-front + litellm + dlp-service + dashboard
+docker-compose.client.yml  # MÁY 1 — static portal
+run_machine2.sh            # MÁY 2 — run the four processes on the host (no Docker)
 ```
 
 ---
 
-## Known limitations
+## Known limitations & TODOs (out of scope — not implemented)
 
-- **No OCR** — sensitive data inside images / screenshots is not detected. As a consequence, **image-only PDFs cannot be fingerprinted** (no extractable text); they are covered by the **exact hash** layer only. This will improve once OCR is added.
-- **No-diacritics evasion is not covered** — fingerprints preserve Vietnamese accents and use a single variant, so stripping/altering diacritics throughout a document will reduce containment and can evade the fingerprint layer (the exact-hash layer still catches verbatim copies).
-- **Containment threshold needs tuning per corpus** — the default `0.35` is a starting point. Too low → false positives on shared boilerplate; too high → misses partial copies. Tune `threshold` per document based on your real document set.
-- **Base64-encoded file content** inside JSON prompts is not decoded before scanning.
-- File text is **truncated at 50,000 characters** for scanning (this also bounds the fingerprint).
-- Uploads larger than `DLP_MAX_UPLOAD_BYTES` (default 25 MiB) are skipped (allowed through) to protect proxy memory/latency.
-- Detection language model is English (`en_core_web_sm`); `PERSON`/`LOCATION`/`ORG` are disabled to avoid false positives on Vietnamese text.
+- **No OCR** — sensitive data inside images/screenshots is not detected;
+  image-only PDFs can't be fingerprinted (covered by the exact-hash layer only).
+- **Response scanning is a no-op** — `async_post_call_success_hook` and a
+  `/scan`-response mode are stubbed with TODOs. The engine already supports it
+  (`engine.redact`); only the wiring is missing. Add this to catch data leakage in
+  model output.
+- **spaCy/Presidio is heavyweight** — the English model is loaded per process; a
+  lighter pipeline is a possible optimization (left as a TODO, **not** changed —
+  detection behaviour must stay identical).
+- **No-diacritics evasion** — fingerprints keep Vietnamese accents and a single
+  variant; stripping accents throughout a doc can reduce containment.
+- **Per-message scanning** — the chat guardrail scans each message's text with a
+  separate `/scan` call (exact redaction write-back). Batching is a possible
+  optimization.
+- File text is truncated at 50,000 chars; uploads over `DLP_MAX_UPLOAD_BYTES`
+  (25 MiB) skip hash/extract/fingerprint.
 
 ---
 
 ## Development
 
 ```bash
-# Run the engine against a sample string
-python test_engine.py
-
-# Exercise the Vietnamese recognizers
-python test_vn_recognizers.py
-
-# Addon regression tests (file-upload paths)
-python test_dlp_addon.py
-
-# Fingerprinting + confidential-file feature (pytest)
+# DLP engine + recognizers + fingerprinting (unchanged)
+python3 test_engine.py
+python3 test_vn_recognizers.py
 pytest test_fingerprint_feature.py -v
+
+# The /scan service (the 3 demo cases)
+pytest tests/test_scan_service.py -v
 ```
 
-Code and configuration (`terms.txt`, `rules.yaml`) hot-reload without a restart. Changes to the addon or Python modules require a rebuild:
-
-```bash
-docker compose up -d --build dlp-proxy
-```
+`terms.txt` and `rules.yaml` hot-reload without a restart. Changes to Python
+modules require restarting the affected process (or `docker compose up --build`).

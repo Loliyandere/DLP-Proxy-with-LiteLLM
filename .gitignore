@@ -1,7 +1,9 @@
 # Secrets & runtime state — never commit
 .env
-certs/
 logs/
+
+# mitmproxy CA certs & private keys — regenerated at runtime, never commit
+certs/
 
 # Python caches
 __pycache__/

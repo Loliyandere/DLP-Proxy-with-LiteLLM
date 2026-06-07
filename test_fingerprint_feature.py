@@ -221,34 +221,14 @@ def test_dashboard_delete_unknown_404(client, tmp_config):
     assert client.delete("/api/confidential/hashes/nope").status_code == 404
 
 
-# ── 7+8. Upload bị chặn (qua addon upload path) ───────────────────────────────
-@pytest.fixture
-def addon(tmp_config):
-    import addons.dlp_addon as a
-    class _DummyLog:
-        def info(self, *x, **k): pass
-        def warn(self, *x, **k): pass
-        def debug(self, *x, **k): pass
-        def error(self, *x, **k): pass
-    a.ctx.log = _DummyLog()
-    return a
+# ── 7+8. Confidential layer chặn (qua dlp.confidential_scan — KHÔNG mitmproxy) ─
+# Logic phát hiện y hệt addon cũ, nay nằm trong dlp/confidential_scan.py và được
+# DLP Service (/scan) gọi. Multipart parsing chuyển sang gateway/front.py.
+from dlp import confidential_scan as cs
+from dlp.rule_engine import rule_engine
 
 
-def _multipart(file_bytes: bytes, filename: str, mime: str):
-    boundary = "----TestBoundary12345"
-    crlf = b"\r\n"
-    body = (
-        b"--" + boundary.encode() + crlf
-        + b'Content-Disposition: form-data; name="file"; filename="'
-        + filename.encode() + b'"' + crlf
-        + b"Content-Type: " + mime.encode() + crlf + crlf
-        + file_bytes + crlf
-        + b"--" + boundary.encode() + b"--" + crlf
-    )
-    return body, f"multipart/form-data; boundary={boundary}"
-
-
-def test_upload_blocked_by_file_hash_even_without_text(addon, tmp_config):
+def test_confidential_blocked_by_file_hash_even_without_text(tmp_config):
     # Bytes nhị phân KHÔNG trích được text (giả lập PDF scan ảnh).
     blob = b"\x00\x01\x02BINARY-NO-TEXT\xff\xfe" * 50
     sha = fe.sha256_bytes(blob)
@@ -256,43 +236,42 @@ def test_upload_blocked_by_file_hash_even_without_text(addon, tmp_config):
         fe.build_hash_entry(sha, "scan.pdf", "Hồ sơ mật scan", "high", "block")
     ]})
 
-    stats = asyncio.run(addon.scan_confidential_file(blob, "scan.pdf"))
+    stats = asyncio.run(cs.scan_confidential_file(blob, "scan.pdf"))
     assert stats is not None
     assert fe.ENTITY_FILE_HASH in stats["pii_types"]
-    # rule engine phải ra "block"
-    assert addon.rule_engine.get_effective_action(stats) == "block"
+    assert rule_engine.get_effective_action(stats) == "block"
     assert stats["infected_files"][0]["label"] == "Hồ sơ mật scan"
 
 
-def test_multipart_upload_blocked_by_fingerprint(addon, tmp_config):
+def test_confidential_blocked_by_fingerprint_when_modified(tmp_config):
     # Enroll fingerprint của tài liệu mật.
     fp = fe.fingerprint_text(VN_DOC, 5)
     fe.save_fingerprints({"documents": [
         fe.build_document_entry("Kế hoạch KD", "kd.txt", fp,
                                 "high", "block", 0.35, 5)
     ]})
-    # Người dùng upload bản SỬA NHẸ qua multipart (Claude-style).
+    # Bản SỬA NHẸ vẫn phải khớp containment → block.
     modified = "Ghi chú. " + VN_DOC + " Tuyệt mật."
-    body, ct = _multipart(modified.encode("utf-8"), "ke_hoach.txt", "text/plain")
 
-    _, stats, infected = asyncio.run(addon.scan_multipart(body, ct))
+    stats = asyncio.run(cs.scan_confidential_file(modified.encode("utf-8"), "ke_hoach.txt"))
+    assert stats is not None
     assert fe.ENTITY_FINGERPRINT in stats["pii_types"]
-    assert addon.rule_engine.get_effective_action(stats) == "block"
-    assert any(f.get("entity") == fe.ENTITY_FINGERPRINT for f in infected)
+    assert rule_engine.get_effective_action(stats) == "block"
+    assert stats["infected_files"][0]["entity"] == fe.ENTITY_FINGERPRINT
 
 
-def test_multipart_upload_blocked_by_hash(addon, tmp_config):
+def test_confidential_blocked_by_exact_hash(tmp_config):
     file_bytes = VN_DOC.encode("utf-8")
     sha = fe.sha256_bytes(file_bytes)
     fe.save_hashes({"files": [fe.build_hash_entry(sha, "kd.txt", "Mật", "high", "block")]})
-    body, ct = _multipart(file_bytes, "kd.txt", "text/plain")
 
-    _, stats, infected = asyncio.run(addon.scan_multipart(body, ct))
+    stats = asyncio.run(cs.scan_confidential_file(file_bytes, "kd.txt"))
+    assert stats is not None
     assert fe.ENTITY_FILE_HASH in stats["pii_types"]
-    assert addon.rule_engine.get_effective_action(stats) == "block"
+    assert rule_engine.get_effective_action(stats) == "block"
 
 
-def test_clean_upload_not_blocked(addon, tmp_config):
+def test_confidential_clean_not_blocked(tmp_config):
     # Không enroll gì → file sạch không bị confidential layer chặn.
-    stats = asyncio.run(addon.scan_confidential_file(b"just a normal harmless file text", "hello.txt"))
+    stats = asyncio.run(cs.scan_confidential_file(b"just a normal harmless file text", "hello.txt"))
     assert stats is None

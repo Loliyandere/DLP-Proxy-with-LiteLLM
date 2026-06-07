@@ -1,0 +1,17 @@
+# docker-compose.client.yml — MÁY 1 (Client / Portal), kept SEPARATE from Máy 2.
+# Serves the static chat UI (client/index.html). In the UI, set the Gateway base
+# URL to the Máy 2 address, e.g. http://192.168.1.50:4000
+#
+# Bring up:  docker compose -f docker-compose.client.yml up
+
+services:
+  client-portal:
+    image: python:3.11-slim
+    container_name: ai-dlp-client
+    restart: unless-stopped
+    working_dir: /client
+    volumes:
+      - ./client:/client
+    command: python3 -m http.server 3000 --bind 0.0.0.0
+    ports:
+      - "3000:3000"     # open http://localhost:3000

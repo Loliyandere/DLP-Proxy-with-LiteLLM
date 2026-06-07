@@ -7,6 +7,7 @@ Hỗ trợ:
   - PDF        : pdfplumber
   - DOCX/DOC   : python-docx
   - XLSX/XLS   : openpyxl
+  - Ảnh        : OCR (EasyOCR vi+en) → đọc text trong hình (CCCD, screenshot…)
   - Text/Code  : utf-8 decode
   - Unknown    : detect từ magic bytes, fallback decode text
 """
@@ -29,9 +30,15 @@ _TEXT_CODE_EXTS = {
     "md", "rst", "tf", "dockerfile",
 }
 
-# Chỉ skip ảnh, media, archive thực sự
+# Ảnh raster → đưa qua OCR (KHÔNG skip nữa). svg/ico vẫn skip (svg là XML text
+# nhưng OCR không áp dụng; ico là icon).
+_IMAGE_EXTS = {
+    "jpg", "jpeg", "png", "bmp", "webp", "tiff", "tif", "gif",
+}
+
+# Chỉ skip media, archive, executable thực sự (ảnh đã chuyển sang OCR ở trên).
 _SKIP_EXTS = {
-    "jpg", "jpeg", "png", "gif", "bmp", "svg", "webp", "ico",
+    "svg", "ico",
     "zip", "rar", "7z", "tar", "gz",
     "exe", "dll", "so",
     "mp3", "mp4", "avi", "mov", "wav",
@@ -46,12 +53,22 @@ _MAGIC_BYTES = [
     (b"\xff\xd8\xff",     "jpg"),
     (b"\x89PNG",          "png"),
     (b"GIF8",             "gif"),
+    (b"BM",               "bmp"),
+    (b"II*\x00",          "tif"),    # TIFF little-endian
+    (b"MM\x00*",          "tif"),    # TIFF big-endian
     (b"ID3",              "mp3"),
 ]
 
 
+def _is_webp(content: bytes) -> bool:
+    """WEBP: 'RIFF'....'WEBP' (4 byte size ở giữa)."""
+    return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+
+
 def _detect_by_magic(content: bytes) -> Optional[str]:
     """Đoán file type từ magic bytes."""
+    if _is_webp(content):
+        return "webp"
     for magic, ext in _MAGIC_BYTES:
         if content[:len(magic)] == magic:
             return ext
@@ -116,6 +133,11 @@ def extract_text(
     # ── XLSX / XLS ───────────────────────────────────────────────────────────
     elif ext in ("xlsx", "xls"):
         text = _extract_xlsx(content)
+
+    # ── Ảnh → OCR ──────────────────────────────────────────────────────────────
+    elif ext in _IMAGE_EXTS:
+        text = _extract_image_ocr(content, filename)
+        file_type = "IMAGE"
 
     # ── Text / Source code ───────────────────────────────────────────────────
     elif ext in _TEXT_CODE_EXTS:
@@ -199,6 +221,16 @@ def _extract_xlsx(content: bytes) -> Optional[str]:
     except Exception as e:
         logger.error(f"[FileExtractor] XLSX error: {e}")
         return None
+
+
+def _extract_image_ocr(content: bytes, filename: str = "image") -> Optional[str]:
+    """OCR ảnh để lấy text. Import lazy để không kéo torch vào mỗi lần import module."""
+    try:
+        from dlp.ocr_engine import extract_text_from_image
+    except Exception as e:
+        logger.warning(f"[FileExtractor] OCR engine unavailable: {e}")
+        return None
+    return extract_text_from_image(content, filename)
 
 
 def _extract_plain_text(content: bytes) -> Optional[str]:

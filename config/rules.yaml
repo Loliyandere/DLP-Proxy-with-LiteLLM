@@ -91,9 +91,9 @@ rules:
   # ── Static terms (config/terms.txt) ────────────────────────────────────────
   - entity: STATIC_TERM
     enabled: true
-    action: block
+    action: redact
     alert: true
-    note: "Từ khóa nội bộ trong terms.txt — block ngay"
+    note: "Từ khóa nội bộ trong terms.txt — redact (thay bằng placeholder)"
 
   # ── Tài liệu mật (fingerprint + hash) ──────────────────────────────────────
   - entity: CONFIDENTIAL_FILE_HASH
