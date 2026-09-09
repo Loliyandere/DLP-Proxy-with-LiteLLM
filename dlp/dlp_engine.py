@@ -357,24 +357,8 @@ class DLPEngine:
         return merged
 
     def _replacement_for_entity(self, entity_type: str) -> str:
-        mapping = {
-            # ── Quốc tế ─────────────────────────────
-            "STATIC_TERM":      "[REDACTED]",
-            "EMAIL_ADDRESS":    "[EMAIL]",
-            "PHONE_NUMBER":     "[PHONE]",
-            "CREDIT_CARD":      "[CREDIT_CARD]",
-            "URL":              "[URL]",
-            "IP_ADDRESS":       "[IP_ADDRESS]",
-            # ── Việt Nam ────────────────────────────
-            "VN_CCCD":          "[CCCD/CMND]",
-            "VN_PHONE":         "[SĐT]",
-            "VN_TAX_CODE":      "[MST]",
-            "VN_PASSPORT":      "[HỘ CHIẾU]",
-            "VN_BANK_ACCOUNT":  "[STK NGÂN HÀNG]",
-            "VN_LICENSE_PLATE": "[BIỂN SỐ XE]",
-            "VN_BHYT":          "[THẺ BHYT]",
-        }
-        return mapping.get(entity_type, self.replacement_token)
+        # Mọi entity đều thay bằng [REDACTED] (không dùng placeholder riêng).
+        return self.replacement_token
 
     def _apply_redaction(self, text: str, spans: List[Tuple[int, int, str]]) -> str:
         result = list(text)

@@ -24,12 +24,15 @@ Nguyên tắc an toàn:
 import json
 import os
 import secrets
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import yaml
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from dlp import fingerprint_engine as fe
 from dlp.file_extractor import extract_text
@@ -44,6 +47,28 @@ MAX_UPLOAD_BYTES = int(os.getenv("DLP_DASHBOARD_MAX_UPLOAD_BYTES", str(25 * 1024
 
 # Thư mục log audit (khớp dlp/audit_logger.py).
 LOG_DIR = Path(os.getenv("DLP_LOG_DIR", str(fe.PROJECT_ROOT / "logs")))
+
+# File rule (khớp dlp/rule_engine.py — cùng config/rules.yaml chia sẻ với dlp-service).
+RULES_PATH = fe.PROJECT_ROOT / "config" / "rules.yaml"
+# File từ khoá STATIC_TERM (khớp dlp/dlp_engine.py FileTermProvider).
+TERMS_PATH = fe.PROJECT_ROOT / "config" / "terms.txt"
+VALID_ACTIONS = ("log", "redact", "block")
+
+# Entity LUÔN phát hiện được, không phụ thuộc danh sách Presidio:
+#   STATIC_TERM    ← FlashText (config/terms.txt)
+#   CONFIDENTIAL_* ← lớp hash/fingerprint (chạy trên mọi file)
+_ALWAYS_ON_ENTITIES = (
+    "STATIC_TERM",
+    "CONFIDENTIAL_FILE_HASH",
+    "CONFIDENTIAL_DOCUMENT_FINGERPRINT",
+)
+# Default KHỚP dlp/dlp_engine.py. Dashboard đọc CÙNG env DLP_PRESIDIO_ENTITIES nên
+# tập "đã có detector" luôn khớp engine thật → cảnh báo chính xác.
+_DEFAULT_PRESIDIO_ENTITIES = (
+    "EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,IP_ADDRESS,URL,"
+    "VN_CCCD,VN_PHONE,VN_TAX_CODE,VN_PASSPORT,"
+    "VN_BANK_ACCOUNT,VN_LICENSE_PLATE,VN_BHYT"
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -389,6 +414,223 @@ def delete_fingerprint(doc_id: str, _: bool = Depends(require_auth)) -> Dict:
     data["documents"] = kept
     fe.save_fingerprints(data)
     return {"status": "deleted", "id": doc_id}
+
+
+# ── Endpoints: rules.yaml editor ─────────────────────────────────────────────────
+#
+# Dashboard chia sẻ volume config/ với dlp-service, và rule_engine đọc lại
+# rules.yaml mỗi request (so sánh mtime). Vì vậy ghi file ở đây → DLP TỰ
+# hot-reload ở request kế tiếp, KHÔNG cần restart. Ghi nguyên tử để không để
+# lại file dở nếu lỗi giữa chừng.
+
+class RuleItem(BaseModel):
+    entity: str
+    enabled: bool = True
+    action: str = "redact"
+    alert: bool = True
+    note: str = ""
+
+
+class RulesPayload(BaseModel):
+    rules: List[RuleItem]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Ghi text nguyên tử: temp CÙNG thư mục → flush → fsync → os.replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_rules() -> List[Dict]:
+    """Đọc rules.yaml → list rule chuẩn hoá (thiếu/hỏng → [])."""
+    if not RULES_PATH.exists():
+        return []
+    try:
+        with RULES_PATH.open("r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except (yaml.YAMLError, OSError):
+        return []
+    out: List[Dict] = []
+    for r in (data.get("rules", []) or []):
+        entity = str(r.get("entity", "")).strip()
+        if not entity:
+            continue
+        out.append({
+            "entity":  entity,
+            "enabled": bool(r.get("enabled", True)),
+            "action":  str(r.get("action", "redact")),
+            "alert":   bool(r.get("alert", True)),
+            "note":    str(r.get("note", "")),
+        })
+    return out
+
+
+_RULES_HEADER = (
+    "# config/rules.yaml — được quản lý qua Admin Dashboard.\n"
+    "# action: log | redact | block. Mạnh nhất thắng: block > redact > log.\n"
+    "# LƯU Ý: file/ảnh chứa PII LUÔN bị block bất kể action (binary không redact giữa chừng được).\n"
+)
+
+
+def _save_rules(rules: List[Dict]) -> None:
+    """Ghi list rule xuống rules.yaml (atomic), giữ thứ tự field cho dễ đọc."""
+    ordered = [
+        {
+            "entity":  r["entity"],
+            "enabled": r["enabled"],
+            "action":  r["action"],
+            "alert":   r["alert"],
+            "note":    r.get("note", ""),
+        }
+        for r in rules
+    ]
+    body = yaml.safe_dump(
+        {"rules": ordered},
+        allow_unicode=True, sort_keys=False, default_flow_style=False,
+    )
+    _atomic_write_text(RULES_PATH, _RULES_HEADER + "\n" + body)
+
+
+def _known_entities() -> List[str]:
+    """
+    Tập entity engine THỰC SỰ phát hiện được. Rule cho entity NGOÀI tập này sẽ
+    trơ (rule_engine chỉ tra action cho entity xuất hiện trong stats.pii_types).
+    = DLP_PRESIDIO_ENTITIES (Presidio + VN recognizers) + lớp luôn-bật.
+    """
+    raw = os.getenv("DLP_PRESIDIO_ENTITIES", _DEFAULT_PRESIDIO_ENTITIES)
+    presidio = [e.strip() for e in raw.split(",") if e.strip()]
+    out: List[str] = []
+    for e in [*presidio, *_ALWAYS_ON_ENTITIES]:
+        if e not in out:
+            out.append(e)
+    return out
+
+
+@app.get("/api/rules")
+def get_rules(_: bool = Depends(require_auth)) -> Dict:
+    """Trả về rule hiện tại + action hợp lệ + tập entity có detector (để UI cảnh báo)."""
+    return {
+        "rules": _load_rules(),
+        "actions": list(VALID_ACTIONS),
+        "known_entities": _known_entities(),
+    }
+
+
+@app.put("/api/rules")
+def put_rules(payload: RulesPayload, _: bool = Depends(require_auth)) -> Dict:
+    """
+    Ghi đè rules.yaml bằng danh sách rule mới.
+
+    Validate: entity không rỗng & không trùng; action ∈ {log, redact, block}.
+    Ghi nguyên tử → dlp-service hot-reload ở request kế tiếp (không restart).
+    """
+    seen = set()
+    cleaned: List[Dict] = []
+    for r in payload.rules:
+        entity = r.entity.strip()
+        if not entity:
+            raise HTTPException(status_code=400, detail="Có rule thiếu entity")
+        if entity in seen:
+            raise HTTPException(status_code=400, detail=f"Entity bị trùng: {entity}")
+        seen.add(entity)
+        if r.action not in VALID_ACTIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Action không hợp lệ '{r.action}' (chỉ: {', '.join(VALID_ACTIONS)})",
+            )
+        cleaned.append({
+            "entity":  entity,
+            "enabled": bool(r.enabled),
+            "action":  r.action,
+            "alert":   bool(r.alert),
+            "note":    r.note or "",
+        })
+    _save_rules(cleaned)
+    return {"status": "ok", "count": len(cleaned)}
+
+
+# ── Endpoints: terms.txt editor (từ khoá STATIC_TERM) ────────────────────────────
+#
+# terms.txt là nguồn của tầng FlashText → mỗi từ khoá khớp CHÍNH XÁC (không phân
+# biệt hoa thường) sinh entity STATIC_TERM. dlp-service hot-reload theo mtime nên
+# ghi file ở đây có hiệu lực ngay (không restart). Ghi nguyên tử.
+
+class TermsPayload(BaseModel):
+    terms: List[str]
+
+
+def _load_terms() -> List[str]:
+    """Đọc terms.txt → list từ khoá (bỏ dòng trống / chú thích #, loại trùng)."""
+    if not TERMS_PATH.exists():
+        return []
+    try:
+        lines = TERMS_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: List[str] = []
+    seen = set()
+    for line in lines:
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        key = t.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
+_TERMS_HEADER = (
+    "# config/terms.txt — từ khoá nội bộ (STATIC_TERM), quản lý qua Admin Dashboard.\n"
+    "# Mỗi dòng 1 từ khoá; khớp CHÍNH XÁC, không phân biệt hoa thường (FlashText).\n"
+    "# Hành động do rule STATIC_TERM trong rules.yaml quyết định.\n"
+)
+
+
+def _save_terms(terms: List[str]) -> int:
+    """Ghi terms.txt (atomic): strip, bỏ trống/chú thích, loại trùng (case-insensitive)."""
+    cleaned: List[str] = []
+    seen = set()
+    for t in terms:
+        s = str(t).strip()
+        if not s or s.startswith("#"):
+            continue
+        key = s.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(s)
+    body = "\n".join(cleaned)
+    _atomic_write_text(TERMS_PATH, _TERMS_HEADER + "\n" + (body + "\n" if body else ""))
+    return len(cleaned)
+
+
+@app.get("/api/terms")
+def get_terms(_: bool = Depends(require_auth)) -> Dict:
+    """Liệt kê từ khoá STATIC_TERM hiện tại."""
+    return {"terms": _load_terms()}
+
+
+@app.put("/api/terms")
+def put_terms(payload: TermsPayload, _: bool = Depends(require_auth)) -> Dict:
+    """Ghi đè terms.txt bằng danh sách từ khoá mới (atomic → dlp-service hot-reload)."""
+    n = _save_terms(payload.terms)
+    return {"status": "ok", "count": n}
 
 
 # ── Static frontend (mount cuối — sau khi mọi /api route đã đăng ký) ──────────────

@@ -37,6 +37,8 @@ document.querySelectorAll(".tab").forEach(btn => {
     el(tab).classList.add("active");
     if (tab === "overview") loadStats();
     if (tab === "manage") { loadHashes(); loadFingerprints(); }
+    if (tab === "rules") loadRules();
+    if (tab === "terms") loadTerms();
     // Logs polling only while the logs tab is visible.
     if (logTimer) { clearInterval(logTimer); logTimer = null; }
     if (tab === "logs") { loadLogs(); logTimer = setInterval(loadLogs, 2000); }
@@ -218,6 +220,141 @@ async function delFp(id) {
   try { await api("/api/confidential/fingerprints/" + encodeURIComponent(id), { method: "DELETE" }); loadFingerprints(); }
   catch (e) { alert("Lỗi: " + e.message); }
 }
+
+// ── Rules editor ────────────────────────────────────────────────────────────
+let KNOWN_ENTITIES = new Set();   // entity engine THỰC SỰ phát hiện được
+
+function ruleRow(r) {
+  const opt = a => `<option value="${a}" ${r.action === a ? "selected" : ""}>${a}</option>`;
+  // Entity CỐ ĐỊNH (chỉ chọn từ tập có detector khi thêm) → hiển thị read-only.
+  return `<tr data-entity="${esc(r.entity)}">
+    <td><code>${esc(r.entity)}</code></td>
+    <td class="center"><input type="checkbox" class="r-enabled" ${r.enabled ? "checked" : ""}></td>
+    <td><select class="r-action">${opt("log")}${opt("redact")}${opt("block")}</select></td>
+    <td class="center"><input type="checkbox" class="r-alert" ${r.alert ? "checked" : ""}></td>
+    <td><input class="r-note" value="${esc(r.note)}"></td>
+    <td><button class="danger" onclick="delRuleRow(this)">Xoá</button></td>
+  </tr>`;
+}
+// Dropdown "Thêm rule" CHỈ liệt kê entity CÓ detector và CHƯA có rule trong bảng.
+function refreshAddOptions() {
+  const present = new Set(
+    [...el("rules-table").querySelectorAll("tbody tr")]
+      .map(tr => (tr.dataset.entity || "").toUpperCase())
+  );
+  const avail = [...KNOWN_ENTITIES].filter(e => !present.has(e)).sort();
+  const sel = el("add-rule-entity");
+  if (avail.length) {
+    sel.innerHTML = avail.map(e => `<option value="${e}">${e}</option>`).join("");
+    sel.disabled = false; el("btn-add-rule").disabled = false;
+  } else {
+    sel.innerHTML = `<option value="">(mọi entity đã có rule)</option>`;
+    sel.disabled = true; el("btn-add-rule").disabled = true;
+  }
+}
+function delRuleRow(btn) {
+  const tr = btn.closest("tr");
+  if (tr) tr.remove();
+  refreshAddOptions();   // entity vừa xoá lại xuất hiện trong dropdown thêm
+}
+async function loadRules() {
+  try {
+    const { rules, known_entities } = await api("/api/rules");
+    KNOWN_ENTITIES = new Set((known_entities || []).map(s => String(s).toUpperCase()));
+    el("rules-table").querySelector("tbody").innerHTML =
+      rules.length ? rules.map(ruleRow).join("") : "";
+    refreshAddOptions();
+    el("rules-result").textContent = "";
+  } catch (e) { el("rules-result").textContent = "Lỗi tải rule: " + e.message; }
+}
+function collectRules() {
+  const rules = [];
+  el("rules-table").querySelectorAll("tbody tr").forEach(tr => {
+    const entity = (tr.dataset.entity || "").trim();
+    if (!entity) return;
+    rules.push({
+      entity,
+      enabled: tr.querySelector(".r-enabled").checked,
+      action:  tr.querySelector(".r-action").value,
+      alert:   tr.querySelector(".r-alert").checked,
+      note:    tr.querySelector(".r-note").value,
+    });
+  });
+  return rules;
+}
+async function saveRules() {
+  const rules = collectRules();
+  try {
+    const r = await api("/api/rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rules }),
+    });
+    el("rules-result").textContent = `✓ Đã lưu ${r.count} rule. DLP sẽ hot-reload tự động.`;
+  } catch (e) { el("rules-result").textContent = "Lỗi: " + e.message; }
+}
+el("btn-add-rule").addEventListener("click", () => {
+  const entity = el("add-rule-entity").value;
+  if (!entity) return;
+  el("rules-table").querySelector("tbody").insertAdjacentHTML(
+    "beforeend", ruleRow({ entity, enabled: true, action: "redact", alert: true, note: "" }));
+  refreshAddOptions();   // bỏ entity vừa thêm khỏi dropdown
+});
+el("btn-save-rules").addEventListener("click", saveRules);
+el("btn-reload-rules").addEventListener("click", loadRules);
+
+// ── Terms editor (từ khoá STATIC_TERM) ───────────────────────────────────────
+function termRow(t) {
+  return `<tr>
+    <td><code class="term-val">${esc(t)}</code></td>
+    <td><button class="danger" onclick="delTermRow(this)">Xoá</button></td>
+  </tr>`;
+}
+function delTermRow(btn) { const tr = btn.closest("tr"); if (tr) tr.remove(); }
+function collectTerms() {
+  return [...el("terms-table").querySelectorAll("tbody tr .term-val")]
+    .map(c => c.textContent.trim()).filter(Boolean);
+}
+async function loadTerms() {
+  try {
+    const { terms } = await api("/api/terms");
+    el("terms-table").querySelector("tbody").innerHTML = terms.length
+      ? terms.map(termRow).join("")
+      : `<tr><td colspan="2" class="muted">Chưa có từ khoá</td></tr>`;
+    el("terms-result").textContent = "";
+  } catch (e) { el("terms-result").textContent = "Lỗi tải từ khoá: " + e.message; }
+}
+function addTerm() {
+  const v = el("term-input").value.trim();
+  if (!v) return;
+  const have = new Set(collectTerms().map(s => s.toLowerCase()));
+  if (have.has(v.toLowerCase())) {
+    el("terms-result").textContent = "Từ khoá đã có: " + v;
+    el("term-input").value = ""; return;
+  }
+  const tbody = el("terms-table").querySelector("tbody");
+  const empty = tbody.querySelector(".muted");
+  if (empty) tbody.innerHTML = "";
+  tbody.insertAdjacentHTML("beforeend", termRow(v));
+  el("term-input").value = "";
+  el("term-input").focus();
+}
+async function saveTerms() {
+  const terms = collectTerms();
+  try {
+    const r = await api("/api/terms", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ terms }),
+    });
+    el("terms-result").textContent = `✓ Đã lưu ${r.count} từ khoá. DLP sẽ hot-reload tự động.`;
+  } catch (e) { el("terms-result").textContent = "Lỗi: " + e.message; }
+}
+el("btn-add-term").addEventListener("click", addTerm);
+el("term-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); addTerm(); }
+});
+el("btn-save-terms").addEventListener("click", saveTerms);
+el("btn-reload-terms").addEventListener("click", loadTerms);
 
 // ── Boot ───────────────────────────────────────────────────────────────────────
 loadStats();

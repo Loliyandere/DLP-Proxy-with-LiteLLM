@@ -18,12 +18,16 @@ class VnCCCDRecognizer(PatternRecognizer):
     còn gộp/tách lệch: "038 204001 234"). Regex 12 chữ số LIỀN sẽ KHÔNG khớp →
     bỏ sót. Vì vậy pattern cho phép dấu cách/chấm GIỮA các chữ số, rồi
     validate_result() bỏ dấu phân tách và kiểm TRA LẠI cấu trúc chặt (mã tỉnh
-    001–096, chữ số thế kỷ/giới tính 1|2) để false-positive không tăng.
+    001–096, chữ số thế kỷ/giới tính 0–3) để false-positive không tăng.
     """
 
     # Cấu trúc chặt sau khi đã BỎ dấu phân tách (dùng để validate):
-    #   0 + mã tỉnh(001–096) + [12] + 8 chữ số = 12 chữ số.
-    _STRICT_12 = re.compile(r"^0(?:0[1-9]|[1-8][0-9]|9[0-6])[12]\d{8}$")
+    #   0 + mã tỉnh(001–096) + [0-3] + 8 chữ số = 12 chữ số.
+    # Chữ số thứ 4 = mã thế kỷ + giới tính: 0=nam/1=nữ (TK20, 1900–1999),
+    # 2=nam/3=nữ (TK21, 2000–2099). Trước đây chỉ nhận [12] nên bỏ sót nam-TK20
+    # và nữ-TK21 (~một nửa dân số). [0-3] phủ trọn người đang sống, vẫn giữ
+    # ràng buộc mã tỉnh + độ dài nên không tăng false-positive đáng kể.
+    _STRICT_12 = re.compile(r"^0(?:0[1-9]|[1-8][0-9]|9[0-6])[0-3]\d{8}$")
     _STRICT_9  = re.compile(r"^0(?:0[1-9]|[1-8][0-9]|9[0-6])\d{6}$")
     _SEP       = re.compile(r"[ .]")
 

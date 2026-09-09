@@ -25,6 +25,19 @@ model_list:
       model: anthropic/claude-sonnet-4-5
       api_key: os.environ/ANTHROPIC_API_KEY
 
+  # ── Wildcard passthrough (cho Claude CLI / clients gửi model id ĐẦY ĐỦ) ─────
+  # Claude Code/CLI gửi tên model thật như "claude-sonnet-4-5-20250929" — KHÔNG
+  # khớp alias "claude" ở trên → 400 "Invalid model name". Entry "*" bắt mọi tên
+  # model còn lại và route sang Anthropic theo đúng tên đó.
+  #
+  # AN TOÀN cho demo Máy 1: LiteLLM ưu tiên khớp EXACT trước wildcard, nên
+  # model="gpt-4o" vẫn về OpenAI, model="claude" vẫn về sonnet-4-5 như cũ. "*"
+  # chỉ chạm tới các tên KHÔNG có entry riêng (vd claude-sonnet-4-5-<date>).
+  - model_name: "*"
+    litellm_params:
+      model: anthropic/*
+      api_key: os.environ/ANTHROPIC_API_KEY
+
 # Tell LiteLLM which provider handles /v1/files uploads. Without this, LiteLLM
 # returns "files_settings is not set" (500). DLP has ALREADY scanned the bytes at
 # the front door by the time the upload reaches here.

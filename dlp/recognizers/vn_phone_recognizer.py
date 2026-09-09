@@ -25,11 +25,14 @@ class VnPhoneRecognizer(PatternRecognizer):
     PATTERNS = [
         Pattern(
             name="vn_phone_full",
+            # Đầu số di động hợp lệ 0[35789]x rồi 7 chữ số còn lại, CHO PHÉP dấu
+            # cách/chấm/gạch ở BẤT KỲ vị trí nào giữa các chữ số. Trước đây cố
+            # định nhóm 3-3-4 nên số viết nhóm 4-3-3 ("0912 345 678") bị bỏ sót.
+            # Vẫn ràng buộc đầu số hợp lệ + đúng 10 chữ số + \b nên không nới FP.
             regex=(
                 r"\b(?:\+84|0084|84)?[\s.-]?"
-                r"(?:0[35789][0-9]|09[0-9])"   # đầu số hợp lệ
-                r"[\s.-]?\d{3}"
-                r"[\s.-]?\d{4}\b"
+                r"0[35789]\d"            # đầu số di động hợp lệ (3 chữ số)
+                r"(?:[\s.-]?\d){7}\b"    # 7 chữ số còn lại, sep tùy ý
             ),
             score=0.80,
         ),

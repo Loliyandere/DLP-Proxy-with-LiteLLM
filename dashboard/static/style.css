@@ -48,7 +48,19 @@ button {
   border-radius: 6px; cursor: pointer; font-size: 13px; margin: 8px 4px 8px 0;
 }
 button.danger { background: #6e2630; }
+button.ghost { background: #21262d; }
 button:hover { filter: brightness(1.1); }
+
+/* Rules editor */
+td.center, th.center { text-align: center; }
+#rules-table td { vertical-align: middle; }
+#rules-table input.r-note { width: 100%; }
+#rules-table td code { background: #161b22; padding: 2px 6px; border-radius: 4px; }
+.rules-add { display: inline-flex; align-items: center; gap: 8px; margin: 8px 8px 8px 0; }
+.rules-add label { color: #8b949e; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+.terms-add { display: flex; gap: 8px; margin: 8px 0; max-width: 480px; }
+.terms-add input { flex: 1; }
+#terms-table td code { background: #161b22; padding: 2px 6px; border-radius: 4px; }
 
 input, select {
   background: #0d1117; color: #e6e6e6; border: 1px solid #30363d;

@@ -202,12 +202,27 @@ async def scan(req: ScanRequest, background: BackgroundTasks) -> Dict:
     # 1. Text → full redact engine.
     redacted_text: Optional[str] = None
     text_stats = empty_stats()
+    infected_files: List[Dict] = []
+    any_text_confidential = False
     if req.text:
         redacted_text, text_stats = await engine.redact(req.text)
+        # Confidential document fingerprint on the pasted prompt text. Copy-pasting
+        # the BODY of an enrolled confidential doc bypasses the file front door
+        # entirely, so the containment check has to run on prompt text too. (Hash is
+        # pointless here — the user pastes text, not the original file bytes.)
+        #
+        # A fingerprint hit means the WHOLE pasted body is the sensitive document,
+        # not a localized span — its match carries no redactable range (start==end).
+        # So we force a block, exactly like any_file_detection, rather than routing
+        # through the redact rule (which would leave the document text untouched).
+        conf = await scan_confidential_fingerprint(req.text, "<prompt-text>")
+        if conf is not None:
+            any_text_confidential = True
+            merge_stats(text_stats, conf)
+            infected_files.extend(conf.get("infected_files", []))
 
     # 2. Files → confidential pre-check + restricted content scan.
     file_stats = empty_stats()
-    infected_files: List[Dict] = []
     any_file_detection = False
     for f in req.files:
         fstats = await _scan_one_file(f)
@@ -224,7 +239,7 @@ async def scan(req: ScanRequest, background: BackgroundTasks) -> Dict:
         total_stats["infected_files"] = infected_files
 
     # 4. Verdict.
-    if any_file_detection:
+    if any_file_detection or any_text_confidential:
         verdict = "block"
         audit_action: Optional[str] = "block"
         redacted_text = None

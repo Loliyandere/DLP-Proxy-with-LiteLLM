@@ -14,6 +14,8 @@
       <button class="tab" data-tab="logs">Realtime Logs</button>
       <button class="tab" data-tab="enroll">Enroll tài liệu mật</button>
       <button class="tab" data-tab="manage">Hash &amp; Fingerprint</button>
+      <button class="tab" data-tab="rules">Rules</button>
+      <button class="tab" data-tab="terms">Từ khoá</button>
     </nav>
   </header>
 
@@ -84,6 +86,55 @@
         <thead><tr><th>ID</th><th>Label</th><th>Source</th><th>Thr.</th><th>Shingle</th><th>#FP</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
+    </section>
+
+    <!-- Rules editor -->
+    <section id="rules" class="page">
+      <h2>Chỉnh sửa rule — config/rules.yaml</h2>
+      <p class="muted">
+        Action mạnh nhất thắng: <b>block &gt; redact &gt; log</b>.
+        File/ảnh chứa PII <b>luôn bị block</b> bất kể action (binary không redact giữa chừng được).
+        Lưu xong DLP <b>tự hot-reload</b> ở request kế tiếp — không cần restart.
+      </p>
+      <table id="rules-table">
+        <thead>
+          <tr><th>Entity</th><th class="center">Bật</th><th>Action</th><th class="center">Alert</th><th>Ghi chú</th><th></th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div class="rules-add">
+        <label>Thêm rule cho entity:
+          <select id="add-rule-entity"></select>
+        </label>
+        <button id="btn-add-rule">+ Thêm</button>
+      </div>
+      <button id="btn-save-rules">💾 Lưu thay đổi</button>
+      <button id="btn-reload-rules" class="ghost">↻ Tải lại (huỷ sửa)</button>
+      <p id="rules-result" class="muted"></p>
+      <p class="muted">Chỉ chọn được entity <b>đã có detector</b> (không tạo entity bịa).
+        Muốn bắt từ khoá tuỳ ý → dùng <code>STATIC_TERM</code> rồi thêm từ vào
+        <code>config/terms.txt</code>.</p>
+    </section>
+
+    <!-- Terms editor (STATIC_TERM keywords) -->
+    <section id="terms" class="page">
+      <h2>Từ khoá nội bộ — config/terms.txt (STATIC_TERM)</h2>
+      <p class="muted">
+        Mỗi từ khoá khớp <b>chính xác</b>, không phân biệt hoa thường → đánh dấu
+        <code>STATIC_TERM</code>. Hành động (redact/block...) do <b>rule STATIC_TERM</b>
+        ở tab Rules quyết định. Lưu xong DLP <b>tự hot-reload</b> — không cần restart.
+      </p>
+      <div class="terms-add">
+        <input type="text" id="term-input" placeholder="nhập từ khoá rồi Enter / + Thêm">
+        <button id="btn-add-term">+ Thêm</button>
+      </div>
+      <table id="terms-table">
+        <thead><tr><th>Từ khoá</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <button id="btn-save-terms">💾 Lưu thay đổi</button>
+      <button id="btn-reload-terms" class="ghost">↻ Tải lại (huỷ sửa)</button>
+      <p id="terms-result" class="muted"></p>
     </section>
   </main>
 

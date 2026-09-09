@@ -275,3 +275,71 @@ def test_confidential_clean_not_blocked(tmp_config):
     # Không enroll gì → file sạch không bị confidential layer chặn.
     stats = asyncio.run(cs.scan_confidential_file(b"just a normal harmless file text", "hello.txt"))
     assert stats is None
+
+
+# ── 9. Dán nội dung tài liệu mật vào Ô PROMPT (không upload file) ──────────────
+# Trước đây luồng prompt text chỉ chạy Presidio + static terms, KHÔNG chạy
+# fingerprint → copy-paste nguyên văn tài liệu mật vào prompt thì lọt. Nay
+# dlp_service.scan() chạy scan_confidential_fingerprint trên req.text và FORCE
+# block (giống đường file) vì fingerprint hit = cả document, không redact span.
+
+def _patch_engine_no_pii(monkeypatch):
+    """
+    Import dlp_service.app với DLPEngine đã được STUB (redact = no-op).
+
+    Lý do: DLPEngine() thật đọc config/terms.txt + nạp spaCy ngay lúc import; ở
+    đây ta chỉ muốn kiểm tra phần WIRING fingerprint vào luồng prompt text, không
+    cần Presidio. Stub trước khi import để engine global của app dùng bản nhẹ.
+    """
+    import sys
+    import dlp.dlp_engine as de
+
+    class _StubEngine:
+        replacement_token = "[REDACTED]"
+
+        def __init__(self, *a, **k):
+            pass
+
+        async def redact(self, text):
+            return text, cs.empty_stats()
+
+    monkeypatch.setattr(de, "DLPEngine", _StubEngine)
+    sys.modules.pop("dlp_service.app", None)   # buộc import lại với engine stub
+    from dlp_service import app as svc
+    return svc
+
+
+def test_pasted_confidential_text_in_prompt_is_blocked(tmp_config, monkeypatch):
+    # Enroll fingerprint của tài liệu mật.
+    fp = fe.fingerprint_text(VN_DOC, 5)
+    fe.save_fingerprints({"documents": [
+        fe.build_document_entry("Kế hoạch KD", "kd.txt", fp,
+                                "high", "block", 0.35, 5)
+    ]})
+    svc = _patch_engine_no_pii(monkeypatch)
+
+    # Người dùng DÁN (đã sửa nhẹ) nội dung tài liệu mật vào ô prompt.
+    pasted = "Ghi chú nội bộ. " + VN_DOC + " Tuyệt mật."
+    req = svc.ScanRequest(text=pasted, context=svc.ScanContext(source="chat"))
+    resp = asyncio.run(svc.scan(req, svc.BackgroundTasks()))
+
+    assert resp["verdict"] == "block"
+    assert fe.ENTITY_FINGERPRINT in resp["pii_types"]
+    assert resp["redacted_text"] is None            # block → KHÔNG cho text đi tiếp
+    assert resp["infected_files"][0]["entity"] == fe.ENTITY_FINGERPRINT
+
+
+def test_clean_prompt_text_not_blocked_by_fingerprint(tmp_config, monkeypatch):
+    # Enroll tài liệu mật, nhưng prompt là nội dung KHÁC HẲN → không chặn.
+    fp = fe.fingerprint_text(VN_DOC, 5)
+    fe.save_fingerprints({"documents": [
+        fe.build_document_entry("Kế hoạch KD", "kd.txt", fp,
+                                "high", "block", 0.35, 5)
+    ]})
+    svc = _patch_engine_no_pii(monkeypatch)
+
+    req = svc.ScanRequest(text="Hôm nay trời đẹp, mình đi ăn phở nhé.")
+    resp = asyncio.run(svc.scan(req, svc.BackgroundTasks()))
+
+    assert resp["verdict"] == "allow"
+    assert fe.ENTITY_FINGERPRINT not in resp["pii_types"]

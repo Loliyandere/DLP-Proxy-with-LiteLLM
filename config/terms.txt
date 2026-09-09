@@ -1,4 +1,11 @@
+# config/terms.txt — từ khoá nội bộ (STATIC_TERM), quản lý qua Admin Dashboard.
+# Mỗi dòng 1 từ khoá; khớp CHÍNH XÁC, không phân biệt hoa thường (FlashText).
+# Hành động do rule STATIC_TERM trong rules.yaml quyết định.
+
 Project Phoenix
 super_secret_token
 internal_api_gateway
 database_password
+Viettel Digital Talent 2026
+Lưu hành nội bộ
+VDT 2025
